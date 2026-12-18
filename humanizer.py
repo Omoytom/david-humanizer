@@ -44,6 +44,19 @@ MODEL = os.environ.get("HUMANIZER_MODEL", "claude-sonnet-5-5")
 # Which standard the output is corrected to (spelling and usage), e.g. "British English", "American English".
 ENGLISH = os.environ.get("HUMANIZER_ENGLISH", "British English")
 
+# How deeply a rewrite changes the draft: light, medium or strong.
+STRENGTHS = ("light", "medium", "strong")
+STRENGTH_HELP = {
+    "light": "fix AI patterns and errors only; keep sentences that already read well",
+    "medium": "reword most sentences, same points in the same order",
+    "strong": "rewrite each paragraph afresh in your voice (facts, quotes, headings kept)",
+}
+STRENGTH = os.environ.get("HUMANIZER_STRENGTH", "medium").strip().lower() or "medium"
+if STRENGTH not in STRENGTHS:
+    print(f"  ! HUMANIZER_STRENGTH={STRENGTH!r} isn't one of {', '.join(STRENGTHS)}; using medium",
+          file=sys.stderr)
+    STRENGTH = "medium"
+
 # What counts as a real error versus a deliberate style choice. Shared by every prompt.
 ERROR_POLICY = f"""Correctness standard: {ENGLISH}.
 Real errors (always fix, never imitate): wrong grammar, subject-verb agreement, wrong or mixed
@@ -557,6 +570,54 @@ def count_edits(before, after):
     return sum(1 for op in sm.get_opcodes() if op[0] != "equal")
 
 
+def wording_overlap(before, after):
+    """(words kept in place, total words on both sides), comparing prose case-insensitively."""
+    import difflib
+
+    def norm(t):
+        t = t.replace("’", "'").replace("‘", "'")
+        return [w.lower() for w in words(prose_only(t))]
+
+    a, b = norm(before), norm(after)
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    return sum(m.size for m in sm.get_matching_blocks()), len(a) + len(b)
+
+
+# --------------------------------------------------------------------------
+# Curly quotes
+# --------------------------------------------------------------------------
+
+CODE_SPAN_RE = re.compile(r"```.*?```|`[^`\n]+`", re.S)
+# Words that start with an apostrophe, not an opening quote: '90s, 'em, 'tis, rock 'n' roll...
+ELISION_RE = re.compile(r"\d0s\b|\d\d\b|em\b|tis\b|twas\b|til\b|n'", re.I)
+
+
+def uses_curly_quotes(text):
+    return bool(re.search("[“”‘’]", CODE_SPAN_RE.sub(" ", text)))
+
+
+def curl_quotes(text):
+    """Turn straight quotes and apostrophes into curly ones, leaving code blocks and inline code alone."""
+    in_code = [False] * len(text)
+    for m in CODE_SPAN_RE.finditer(text):
+        in_code[m.start():m.end()] = [True] * (m.end() - m.start())
+    chars = list(text)
+    for i, ch in enumerate(chars):
+        if in_code[i] or ch not in "\"'":
+            continue
+        j = i - 1
+        while j >= 0 and chars[j] in "*_":  # look past markdown emphasis markers
+            j -= 1
+        prev = chars[j] if j >= 0 else "\n"
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        opens = (prev.isspace() or prev in "([{<“‘—–") and nxt != "" and not nxt.isspace()
+        if ch == '"':
+            chars[i] = "“" if opens else "”"
+        else:
+            chars[i] = "‘" if opens and not ELISION_RE.match(text, i + 1) else "’"
+    return "".join(chars)
+
+
 # --------------------------------------------------------------------------
 # Profile
 # --------------------------------------------------------------------------
@@ -723,8 +784,9 @@ def numbers_in(text):
     return set(x.rstrip(".,") for x in re.findall(r"\d[\d,.]*%?", prose_only(text)))
 
 
-def diagnose(text, profile):
-    """List concrete problems a revision pass should fix."""
+def diagnose(text, profile, rhythm=True):
+    """List concrete problems a revision pass should fix.
+    rhythm=False skips the sentence-length checks, which can only be fixed by restructuring."""
     allow = set(profile.get("allowed_tells", [])) if profile else set()
     base = profile["metrics"] if profile else {}
     m = metrics(text)
@@ -741,12 +803,12 @@ def diagnose(text, profile):
                       f"{em_base}/1k). Use commas, full stops, or parentheses instead.")
 
     cv_base = base.get("sent_len_cv", 0.55)
-    if m["sentences"] >= 6 and m["sent_len_cv"] < min(cv_base * 0.8, 0.45):
+    if rhythm and m["sentences"] >= 6 and m["sent_len_cv"] < min(cv_base * 0.8, 0.45):
         issues.append(f"Sentence lengths are too uniform (variation {m['sent_len_cv']} vs "
                       f"writer's {cv_base}). Mix in short punchy sentences and a few longer ones.")
 
     mean_base = base.get("sent_len_mean")
-    if mean_base and m["sentences"] >= 6 and abs(m["sent_len_mean"] - mean_base) > max(5, mean_base * 0.3):
+    if rhythm and mean_base and m["sentences"] >= 6 and abs(m["sent_len_mean"] - mean_base) > max(5, mean_base * 0.3):
         issues.append(f"Average sentence length is {m['sent_len_mean']} words; the writer "
                       f"averages {mean_base}. Adjust.")
 
@@ -762,10 +824,36 @@ def diagnose(text, profile):
     return issues, m
 
 
-def build_system(profile):
+DEPTH_RULES = {
+    "light": (
+        "Rewriting depth: LIGHT. Make the smallest changes that do the job. Fix real errors, remove "
+        "the machine-writing habits listed below, and rephrase only sentences that sound unnatural "
+        "or unlike the writer. Leave every sentence that already reads well exactly as it is. "
+        "Do not reword for the sake of it, and keep the sentence and paragraph structure."
+    ),
+    "medium": (
+        "Rewriting depth: MEDIUM. Reword most sentences so they sound like the writer, making the "
+        "same points in the same order, paragraph by paragraph. Sentences that already sound "
+        "exactly like the writer may stay."
+    ),
+    "strong": (
+        "Rewriting depth: STRONG. Rewrite each paragraph afresh, as the writer would have written it "
+        "from the same notes: change the wording throughout and restructure sentences freely, "
+        "merging or splitting them within the paragraph. Still keep every fact, and keep quotations "
+        "word for word. Keep headings exactly as they are (fix only real errors in them) and keep "
+        "the sections in the same order; each paragraph's content stays in its section."
+    ),
+}
+
+
+def build_system(profile, strength=STRENGTH):
+    headings = ("headings stay as they are, apart from real errors" if strength != "medium"
+                else "headings (reword lightly at most)")
     parts = [
         "You rewrite drafts so they read as if one specific person wrote them by hand. "
         "You are an editor, not an author: you change how things are said, never what is said.",
+        "",
+        DEPTH_RULES[strength],
         "",
         "Hard rules:",
         "- Keep every claim, argument, fact, name, number, date, quote and citation. "
@@ -774,7 +862,7 @@ def build_system(profile):
         "and expression error in the draft. Imitate the writer's voice, never their mistakes: if "
         "the style guide lists recurring errors, avoid them.",
         ERROR_POLICY,
-        "- Keep markdown structure: headings (reword lightly at most), lists stay lists, "
+        f"- Keep markdown structure: {headings}, lists stay lists, "
         "**bold** and *italic* markers stay on the same ideas.",
         "- Leave any [[CODE_n]] placeholder exactly as it is.",
         "- Length should be within about 15% of the original chunk.",
@@ -815,14 +903,17 @@ def build_system(profile):
     return "\n".join(parts)
 
 
-def rewrite_text(src, profile, chunk_words=700, passes=2, proofread=True):
+def rewrite_text(src, profile, chunk_words=700, passes=2, proofread=True, strength=STRENGTH):
+    """Rewrite the document. Returns (text, percentage of the wording that changed)."""
     chunks = chunk_document(src, chunk_words)
-    system = build_system(profile)
+    system = build_system(profile, strength)
     headings = [l.strip() for l in src.splitlines() if l.lstrip().startswith("#")]
     outline = "\n".join(headings) if headings else "(no headings)"
-    print(f"Rewriting {len(words(src)):,} words in {len(chunks)} chunk(s) with {MODEL}...")
+    print(f"Rewriting {len(words(src)):,} words in {len(chunks)} chunk(s) with {MODEL} "
+          f"({strength} rewrite)...")
 
     out_chunks = []
+    kept, total = 0, 0  # for the percentage of wording changed, summed chunk by chunk
     for i, chunk in enumerate(chunks, 1):
         masked, blocks = protect_code(chunk)
         if not words(re.sub(r"\[\[CODE_\d+\]\]", "", masked)):
@@ -839,15 +930,16 @@ def rewrite_text(src, profile, chunk_words=700, passes=2, proofread=True):
         draft = llm(system, user)
 
         for _ in range(passes):
-            issues, _m = diagnose(restore_code(draft, blocks), profile)
+            # a light rewrite isn't pushed into restructuring sentences to change their rhythm
+            issues, _m = diagnose(restore_code(draft, blocks), profile, rhythm=strength != "light")
             if not issues:
                 break
             print(f"  chunk {i}: revising ({len(issues)} issue(s))")
             draft = llm(
                 system,
                 "Here is a rewritten chunk and the original it came from. Revise the rewrite to "
-                "fix the listed problems while keeping the meaning and the writer's voice. "
-                "Output only the revised text.\n\n"
+                "fix the listed problems while keeping the meaning, the writer's voice and the "
+                f"{strength} rewriting depth. Output only the revised text.\n\n"
                 "Problems:\n- " + "\n- ".join(issues) +
                 f"\n\n<original>\n{masked}\n</original>\n\n<rewrite>\n{draft}\n</rewrite>",
             )
@@ -871,8 +963,11 @@ def rewrite_text(src, profile, chunk_words=700, passes=2, proofread=True):
             print(f"  ! chunk {i}: these numbers from the original are missing, check them: "
                   f"{', '.join(sorted(lost))}")
         out_chunks.append(result)
+        k, t = wording_overlap(chunk, result)
+        kept, total = kept + k, total + t
         print(f"  chunk {i}/{len(chunks)} done")
-    return "\n\n".join(out_chunks).strip() + "\n"
+    changed = round(100 * (1 - 2 * kept / total)) if total else 0
+    return "\n\n".join(out_chunks).strip() + "\n", changed
 
 
 def save_outputs(text, input_path, out, fmt, suffix):
@@ -917,13 +1012,15 @@ def proofread_file(input_path, out=None, fmt="docx", chunk_words=700):
         out_chunks.append(fixed)
         print(f"  chunk {i}/{len(chunks)}: {n} correction(s)")
     result = "\n\n".join(out_chunks).strip() + "\n"
+    if uses_curly_quotes(src):
+        result = curl_quotes(result)
     saved = save_outputs(result, input_path, out, fmt, "corrected")
     print(f"\n{total} correction(s) in total. Your wording and voice are otherwise unchanged.")
     return saved
 
 
 def humanize_file(input_path, profile, out=None, fmt="docx", chunk_words=700, passes=2,
-                  proofread=True):
+                  proofread=True, strength=STRENGTH):
     """Read any supported file, rewrite it, save .docx and/or .md. Returns saved paths."""
     input_path = Path(input_path)
     if not profile:
@@ -933,10 +1030,13 @@ def humanize_file(input_path, profile, out=None, fmt="docx", chunk_words=700, pa
     src = read_document(input_path)
     if not words(src):
         sys.exit(f"No text found in {input_path.name}.")
-    result = rewrite_text(src, profile, chunk_words, passes, proofread)
+    result, changed = rewrite_text(src, profile, chunk_words, passes, proofread, strength)
+    if uses_curly_quotes(src):  # match the original's typography
+        result = curl_quotes(result)
     saved = save_outputs(result, input_path, out, fmt, "humanized")
     print()
     report(src, result, profile)
+    print(f"\nRoughly {changed}% of the wording changed ({strength} rewrite).")
     return saved
 
 
@@ -1056,6 +1156,21 @@ def open_file(path):
         pass
 
 
+def ask_strength():
+    print("\nHow much should it change?")
+    for i, s in enumerate(STRENGTHS, 1):
+        print(f"  {i}. {s:<7} {STRENGTH_HELP[s]}")
+    raw = input(f"Choose 1-3 (Enter = {STRENGTH}): ").strip().lower()
+    if not raw:
+        return STRENGTH
+    if raw.isdigit() and 1 <= int(raw) <= len(STRENGTHS):
+        return STRENGTHS[int(raw) - 1]
+    if raw in STRENGTHS:
+        return raw
+    print(f"Didn't recognise that; using {STRENGTH}.")
+    return STRENGTH
+
+
 def interactive():
     for d in (SAMPLES_DIR, DRAFTS_DIR, OUTPUT_DIR):
         d.mkdir(exist_ok=True)
@@ -1082,7 +1197,7 @@ def interactive():
             if choice == "1":
                 f = pick_file(DRAFTS_DIR, "to humanize")
                 if f:
-                    saved = humanize_file(f, profile)
+                    saved = humanize_file(f, profile, strength=ask_strength())
                     if input("\nOpen the Word file now? [Y/n]: ").strip().lower() in ("", "y", "yes"):
                         open_file(saved[0])
             elif choice == "2":
@@ -1125,11 +1240,16 @@ def main():
     argv = sys.argv[1:]
     if not argv:
         return interactive()
-    # `humanizer.py somefile.docx` (also what happens when you drag a file onto run.bat)
-    if argv[0] not in ("profile", "rewrite", "proofread", "check", "-h", "--help") and Path(argv[0]).is_file():
+    # `humanizer.py somefile.docx [--strength light]` (also what happens when you drag a file onto run.bat)
+    if (argv[0] not in ("profile", "rewrite", "proofread", "check", "-h", "--help")
+            and any(Path(a).is_file() for a in argv)):
+        q = argparse.ArgumentParser(description="Humanize one or more files.")
+        q.add_argument("files", nargs="+")
+        q.add_argument("--strength", choices=STRENGTHS, default=STRENGTH)
+        qa = q.parse_args(argv)
         profile = load_profile(DEFAULT_PROFILE, required=False)
-        for f in argv:
-            humanize_file(f, profile)
+        for f in qa.files:
+            humanize_file(f, profile, strength=qa.strength)
         return
 
     ap = argparse.ArgumentParser(description="Rewrite long-form writing in your own voice.")
@@ -1150,6 +1270,9 @@ def main():
     r.add_argument("--chunk-words", type=int, default=700)
     r.add_argument("--passes", type=int, default=2, help="max revise passes per chunk (0 = none)")
     r.add_argument("--no-proofread", action="store_true", help="skip the final grammar pass")
+    r.add_argument("--strength", choices=STRENGTHS, default=STRENGTH,
+                   help="rewriting depth: light, medium or strong "
+                        f"(default {STRENGTH}, from HUMANIZER_STRENGTH)")
 
     g = sub.add_parser("proofread", help="correct grammar and expression only, keep the wording")
     g.add_argument("input")
@@ -1166,7 +1289,7 @@ def main():
         build_profile(args.samples or [str(SAMPLES_DIR)], args.out, args.exemplar_words)
     elif args.cmd == "rewrite":
         humanize_file(args.input, load_profile(args.profile), args.out, args.format,
-                      args.chunk_words, args.passes, not args.no_proofread)
+                      args.chunk_words, args.passes, not args.no_proofread, args.strength)
     elif args.cmd == "proofread":
         proofread_file(args.input, args.out, args.format, args.chunk_words)
     elif args.cmd == "check":
