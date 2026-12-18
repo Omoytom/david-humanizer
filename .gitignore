@@ -1,0 +1,17 @@
+# secrets
+.env
+
+# your writing, drafts and generated output
+samples/*
+!samples/README.md
+drafts/*
+!drafts/README.md
+output/*
+!output/README.md
+profile.json
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
