@@ -970,6 +970,21 @@ def rewrite_text(src, profile, chunk_words=700, passes=2, proofread=True, streng
     return "\n\n".join(out_chunks).strip() + "\n", changed
 
 
+def _save_unlocked(path, write):
+    """Write to path; if it's locked (e.g. open in Word), save as 'name (2)', 'name (3)'... instead."""
+    for n in range(1, 100):
+        p = path if n == 1 else path.with_name(f"{path.stem} ({n}){path.suffix}")
+        try:
+            write(p)
+        except PermissionError:
+            if n == 1:
+                print(f"\n  ! {path.name} is open in another program (close it in Word to "
+                      "overwrite it next time); saving under a new name instead")
+            continue
+        return p
+    sys.exit(f"Couldn't save {path.name}: every file name tried is locked.")
+
+
 def save_outputs(text, input_path, out, fmt, suffix):
     if out:
         base = Path(out).with_suffix("")
@@ -979,13 +994,11 @@ def save_outputs(text, input_path, out, fmt, suffix):
     base.parent.mkdir(parents=True, exist_ok=True)
     saved = []
     if fmt in ("docx", "both"):
-        p = base.with_suffix(".docx")
-        write_docx(text, p, title=input_path.stem)
-        saved.append(p)
+        saved.append(_save_unlocked(base.with_suffix(".docx"),
+                                    lambda p: write_docx(text, p, title=input_path.stem)))
     if fmt in ("md", "both"):
-        p = base.with_suffix(".md")
-        p.write_text(text, encoding="utf-8")
-        saved.append(p)
+        saved.append(_save_unlocked(base.with_suffix(".md"),
+                                    lambda p: p.write_text(text, encoding="utf-8")))
     print()
     for p in saved:
         print(f"Saved: {p}")
